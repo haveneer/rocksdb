@@ -8009,6 +8009,14 @@ Status ReactiveVersionSet::Recover(
   return s;
 }
 
+namespace {
+// The largest MANIFEST that the next catch-up after a failed one re-reads from
+// its start. The re-read holds the DB mutex for the whole MANIFEST; above this
+// size the error is kept until the primary writes a new MANIFEST, or until the
+// secondary is reopened.
+constexpr uint64_t kMaxManifestRereadBytes = uint64_t{4} << 20;
+}  // anonymous namespace
+
 Status ReactiveVersionSet::ReadAndApply(
     InstrumentedMutex* mu,
     std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
@@ -8022,12 +8030,99 @@ Status ReactiveVersionSet::ReadAndApply(
   Status s;
   log::Reader* reader = manifest_reader->get();
   assert(reader);
-  s = MaybeSwitchManifest(reader->GetReporter(), manifest_reader);
+  const Status failure =
+      !manifest_tailer_->status().ok()
+          ? manifest_tailer_->status()
+          : (manifest_read_status ? *manifest_read_status : Status::OK());
+  if (!failure.ok() && reread_failed_) {
+    // A re-read of this MANIFEST failed as well, so the failure is in the
+    // MANIFEST itself. Replaying it again would hold the DB mutex for the
+    // whole MANIFEST on every catch-up; keep the error (cheap) until the
+    // primary writes a new MANIFEST, which is read like any other.
+    const std::string failed_manifest = reader->file()->file_name();
+    s = MaybeSwitchManifest(reader->GetReporter(), manifest_reader);
+    if (!s.ok()) {
+      return s;
+    }
+    if (manifest_reader->get()->file()->file_name() == failed_manifest) {
+      return failure;
+    }
+    manifest_tailer_->ClearFailedCatchUp();
+    if (manifest_read_status) {
+      *manifest_read_status = Status::OK();
+    }
+    reread_failed_ = false;
+  } else if (!failure.ok()) {
+    // The last catch-up failed. Its error used to stick: every later catch-up
+    // returned it, and only a new instance could catch up again. The record
+    // it failed on was consumed, so continuing after it could skip an edit;
+    // re-read the current MANIFEST from its start instead, the way a switch
+    // to a new MANIFEST reads one. Once per failure: if the re-read fails too,
+    // the error is kept (above). The re-read holds the DB mutex for the whole
+    // MANIFEST, so a MANIFEST larger than kMaxManifestRereadBytes is never
+    // re-read: the error is kept, and a fresh instance (opened without that
+    // mutex) is the cure.
+    uint64_t max_reread_bytes = kMaxManifestRereadBytes;
+    TEST_SYNC_POINT_CALLBACK("ReactiveVersionSet::ReadAndApply:MaxRereadBytes",
+                             &max_reread_bytes);
+    // The size of the MANIFEST that the re-read reads: the one CURRENT names
+    // now, which is the old one unless the primary has switched since.
+    std::string manifest_path;
+    uint64_t manifest_number = 0;
+    uint64_t manifest_bytes = 0;
+    Status sized = GetCurrentManifestPath(dbname_, fs_.get(),
+                                          /*is_retry=*/false, &manifest_path,
+                                          &manifest_number);
+    if (sized.ok()) {
+      sized = fs_->GetFileSize(manifest_path, IOOptions(), &manifest_bytes,
+                               /*dbg=*/nullptr);
+    }
+    if (!sized.ok()) {
+      // Most likely the primary is switching to a new MANIFEST. Keep the
+      // error; the next catch-up tries again.
+      ROCKS_LOG_WARN(db_options_->info_log,
+                     "Cannot size the MANIFEST to re-read after a failed "
+                     "catch-up (%s): %s",
+                     sized.ToString().c_str(), failure.ToString().c_str());
+      return failure;
+    }
+    if (manifest_bytes > max_reread_bytes) {
+      ROCKS_LOG_WARN(db_options_->info_log,
+                     "Not re-reading the MANIFEST %s (%" PRIu64
+                     " bytes, limit %" PRIu64 ") after a failed catch-up: %s",
+                     manifest_path.c_str(), manifest_bytes, max_reread_bytes,
+                     failure.ToString().c_str());
+      reread_failed_ = true;
+      return failure;
+    }
+    ROCKS_LOG_WARN(db_options_->info_log,
+                   "Re-reading the MANIFEST (%" PRIu64
+                   " bytes) after a failed catch-up: %s",
+                   manifest_bytes, failure.ToString().c_str());
+    manifest_tailer_->PrepareToReReadManifest();
+    if (manifest_read_status) {
+      *manifest_read_status = Status::OK();
+    }
+    reread_manifest_ = true;
+  }
+  const bool rereading = reread_manifest_;
+  const uint64_t reread_start_micros = rereading ? clock_->NowMicros() : 0;
+  s = MaybeSwitchManifest(manifest_reader->get()->GetReporter(),
+                          manifest_reader);
   if (!s.ok()) {
     return s;
   }
   manifest_tailer_->Iterate(*(manifest_reader->get()), manifest_read_status);
+  // Iterate() also keeps a failed read of the MANIFEST in the tailer's status.
   s = manifest_tailer_->status();
+  if (rereading) {
+    ROCKS_LOG_WARN(
+        db_options_->info_log, "Re-read the MANIFEST in %" PRIu64 " us: %s",
+        clock_->NowMicros() - reread_start_micros, s.ToString().c_str());
+    if (!s.ok()) {
+      reread_failed_ = true;
+    }
+  }
   if (s.ok()) {
     *cfds_changed = std::move(manifest_tailer_->GetUpdatedColumnFamilies());
   }
@@ -8050,13 +8145,13 @@ Status ReactiveVersionSet::MaybeSwitchManifest(
     return s;
   }
   std::unique_ptr<FSSequentialFile> manifest_file;
-  if (manifest_reader->get() != nullptr &&
+  if (!reread_manifest_ && manifest_reader->get() != nullptr &&
       manifest_reader->get()->file()->file_name() == manifest_path) {
     // CURRENT points to the same MANIFEST as before, no need to switch
     // MANIFEST.
     return s;
   }
-  assert(nullptr == manifest_reader->get() ||
+  assert(reread_manifest_ || nullptr == manifest_reader->get() ||
          manifest_reader->get()->file()->file_name() != manifest_path);
   s = fs_->FileExists(manifest_path, IOOptions(), nullptr);
   if (s.IsNotFound()) {
@@ -8091,6 +8186,7 @@ Status ReactiveVersionSet::MaybeSwitchManifest(
     if (manifest_tailer_) {
       manifest_tailer_->PrepareToReadNewManifest();
     }
+    reread_manifest_ = false;
   } else if (s.IsPathNotFound()) {
     // This can happen if the primary switches to a new MANIFEST after the
     // secondary reads the CURRENT file but before the secondary actually

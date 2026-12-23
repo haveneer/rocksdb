@@ -1951,6 +1951,11 @@ class ReactiveVersionSet : public VersionSet {
 
  private:
   std::unique_ptr<ManifestTailer> manifest_tailer_;
+  // A catch-up failed: the next one re-reads the current MANIFEST from its
+  // start instead of continuing after the record it failed on.
+  bool reread_manifest_ = false;
+  // That re-read failed as well: the error is kept until a new MANIFEST.
+  bool reread_failed_ = false;
   // TODO: plumb Env::IOActivity, Env::IOPriority
   const ReadOptions read_options_;
   using VersionSet::LogAndApply;

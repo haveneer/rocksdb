@@ -7,6 +7,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
+#include <functional>
+
 #include "db/blob/blob_index.h"
 #include "db/db_impl/db_impl_secondary.h"
 #include "db/db_test_util.h"
@@ -122,6 +125,26 @@ void DBSecondaryTestBase::CheckFileTypeCounts(const std::string& dir,
 class DBSecondaryTest : public DBSecondaryTestBase {
  public:
   explicit DBSecondaryTest() : DBSecondaryTestBase("db_secondary_test") {}
+
+ protected:
+  // Opens the primary with `options` and `primary_cfs` (besides the default
+  // column family), then a secondary with `secondary_cfs` and
+  // max_open_files = -1.
+  void OpenPrimaryAndSecondary(const Options& options,
+                               const std::vector<std::string>& primary_cfs,
+                               const std::vector<std::string>& secondary_cfs);
+
+  // The value of `key` in the secondary, "NOT_FOUND", or the error.
+  std::string SecondaryGet(const std::string& key,
+                           ColumnFamilyHandle* cf = nullptr);
+
+  // Writes `value` to "foo" in the default column family and to "bar" in
+  // column family 1, then flushes both, in one AtomicGroup with atomic_flush.
+  void PutAndAtomicFlush(const std::string& value);
+
+  // Opens a primary with atomic_flush and "cf1", and its secondary, then fails
+  // a catch-up inside an AtomicGroup. Sets `*options` to the primary's.
+  void FailCatchUpInsideAnAtomicGroup(Options* options);
 };
 
 TEST_F(DBSecondaryTest, FailOpenIfLoggerCreationFail) {
@@ -1301,6 +1324,383 @@ TEST_F(DBSecondaryTest, PrimaryCreatesColumnFamilyAfterSecondaryOpen) {
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
   ASSERT_OK(db_secondary_->Get(ropts, "foo", &value));
   ASSERT_EQ("foo_val_3", value);
+}
+
+namespace {
+// Through the ManifestTailer::ApplyVersionEdit:Status sync point, fails with
+// Corruption each edit that the secondary applies for which `fail` returns
+// true, given the number of edits applied before it. Counts every edit in
+// `*applied`.
+void FailAppliedEdits(std::function<bool(int)> fail, int* applied) {
+  SyncPoint::GetInstance()->SetCallBack(
+      "ManifestTailer::ApplyVersionEdit:Status", [fail, applied](void* arg) {
+        auto* s = static_cast<Status*>(arg);
+        if (s->ok() && fail(*applied)) {
+          *s = Status::Corruption("injected");
+        }
+        ++*applied;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+}
+
+// Lowers the size of the largest MANIFEST that a failed catch-up re-reads.
+void LimitManifestReread(uint64_t max_bytes) {
+  SyncPoint::GetInstance()->SetCallBack(
+      "ReactiveVersionSet::ReadAndApply:MaxRereadBytes",
+      [max_bytes](void* arg) { *static_cast<uint64_t*>(arg) = max_bytes; });
+  SyncPoint::GetInstance()->EnableProcessing();
+}
+
+void ClearSyncPoints() {
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+}  // anonymous namespace
+
+void DBSecondaryTest::OpenPrimaryAndSecondary(
+    const Options& options, const std::vector<std::string>& primary_cfs,
+    const std::vector<std::string>& secondary_cfs) {
+  if (primary_cfs.empty()) {
+    Reopen(options);
+  } else {
+    CreateAndReopenWithCF(primary_cfs, options);
+  }
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies(secondary_cfs, secondary_options);
+}
+
+std::string DBSecondaryTest::SecondaryGet(const std::string& key,
+                                          ColumnFamilyHandle* cf) {
+  ReadOptions ropts;
+  ropts.verify_checksums = true;
+  std::string value;
+  Status s = db_secondary_->Get(
+      ropts, cf != nullptr ? cf : db_secondary_->DefaultColumnFamily(), key,
+      &value);
+  if (s.IsNotFound()) {
+    return "NOT_FOUND";
+  }
+  return s.ok() ? value : s.ToString();
+}
+
+void DBSecondaryTest::PutAndAtomicFlush(const std::string& value) {
+  ASSERT_OK(Put("foo", value));
+  ASSERT_OK(Put(1 /*cf*/, "bar", value));
+  ASSERT_OK(dbfull()->Flush(FlushOptions(), handles_));
+}
+
+void DBSecondaryTest::FailCatchUpInsideAnAtomicGroup(Options* options) {
+  options->env = env_;
+  options->atomic_flush = true;
+  options->disable_auto_compactions = true;
+  OpenPrimaryAndSecondary(*options, {"cf1"}, {"cf1"});
+  PutAndAtomicFlush("v1");
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  // The flush of both column families is one AtomicGroup of two edits: fail
+  // the second one, after the first one was applied.
+  PutAndAtomicFlush("v2");
+  int applied = 0;
+  FailAppliedEdits([](int i) { return i == 1; }, &applied);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  ASSERT_EQ(2, applied);
+  ClearSyncPoints();
+}
+
+// A failed catch-up does not stick: the next one re-reads the MANIFEST and
+// the secondary sees every edit, including the one the failed catch-up was
+// reading when it failed.
+TEST_F(DBSecondaryTest, CatchUpRecoversAfterAFailedCatchUp) {
+  Options options;
+  options.env = env_;
+  OpenPrimaryAndSecondary(options, {}, {});
+
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Flush());
+  int applied = 0;
+  FailAppliedEdits([](int i) { return i == 0; }, &applied);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ClearSyncPoints();
+  ASSERT_EQ("foo_val_2", SecondaryGet("foo"));
+
+  // and it keeps catching up
+  ASSERT_OK(Put("foo", "foo_val_3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ("foo_val_3", SecondaryGet("foo"));
+}
+
+// The same after a compaction (an edit that deletes files and adds one) in two
+// column families: the failed catch-up had applied part of the new edits, and
+// the re-read of the MANIFEST still yields exactly the primary's files.
+TEST_F(DBSecondaryTest, CatchUpRecoversAfterAFailedCatchUpOnACompaction) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  OpenPrimaryAndSecondary(options, {"cf1"}, {"cf1"});
+
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(1 /*cf*/, "bar", "bar_val_1"));
+  ASSERT_OK(Flush(1 /*cf*/));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Put("baz", "baz_val_2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->CompactRange(CompactRangeOptions(), handles_[0], nullptr,
+                                   nullptr));
+  ASSERT_OK(Put("foo", "foo_val_3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(1 /*cf*/, "bar", "bar_val_3"));
+  ASSERT_OK(Flush(1 /*cf*/));
+
+  // Fail the second edit the catch-up applies: the first was applied.
+  int applied = 0;
+  FailAppliedEdits([](int i) { return i == 1; }, &applied);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ClearSyncPoints();
+
+  // exactly the primary's files, column family by column family
+  for (int cf = 0; cf < 2; ++cf) {
+    ColumnFamilyMetaData primary;
+    ColumnFamilyMetaData secondary;
+    db_->GetColumnFamilyMetaData(handles_[cf], &primary);
+    db_secondary_->GetColumnFamilyMetaData(handles_secondary_[cf], &secondary);
+    SCOPED_TRACE("column family " + std::to_string(cf));
+    ASSERT_EQ(primary.levels.size(), secondary.levels.size());
+    for (size_t level = 0; level < primary.levels.size(); ++level) {
+      std::vector<std::string> want;
+      std::vector<std::string> got;
+      for (const auto& f : primary.levels[level].files) {
+        want.push_back(f.name);
+      }
+      for (const auto& f : secondary.levels[level].files) {
+        got.push_back(f.name);
+      }
+      std::sort(want.begin(), want.end());
+      std::sort(got.begin(), got.end());
+      ASSERT_EQ(want, got) << "level " << level;
+    }
+    ASSERT_EQ(primary.file_count, secondary.file_count);
+  }
+
+  ASSERT_EQ("foo_val_3", SecondaryGet("foo"));
+  ASSERT_EQ("baz_val_2", SecondaryGet("baz"));
+  ASSERT_EQ("bar_val_3", SecondaryGet("bar", handles_secondary_[1]));
+
+  // and it keeps catching up
+  ASSERT_OK(Put(1 /*cf*/, "bar", "bar_val_4"));
+  ASSERT_OK(Flush(1 /*cf*/));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ("bar_val_4", SecondaryGet("bar", handles_secondary_[1]));
+}
+
+// A failure inside an AtomicGroup (atomic_flush): the re-read does not start
+// inside the group that the failure interrupted.
+TEST_F(DBSecondaryTest, CatchUpRecoversAfterAFailureInsideAnAtomicGroup) {
+  Options options;
+  FailCatchUpInsideAnAtomicGroup(&options);
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ("v2", SecondaryGet("foo"));
+  ASSERT_EQ("v2", SecondaryGet("bar", handles_secondary_[1]));
+
+  // and it keeps catching up, through further AtomicGroups
+  PutAndAtomicFlush("v3");
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ("v3", SecondaryGet("foo"));
+  ASSERT_EQ("v3", SecondaryGet("bar", handles_secondary_[1]));
+}
+
+// The same when the MANIFEST is not re-read, and the secondary reads the
+// primary's next MANIFEST instead: it must build the Versions of that
+// MANIFEST, not wait for the end of the interrupted group, which would keep
+// its old view while the catch-up succeeds.
+TEST_F(DBSecondaryTest, ANewManifestIsReadAfterAFailureInsideAnAtomicGroup) {
+  Options options;
+  FailCatchUpInsideAnAtomicGroup(&options);
+  LimitManifestReread(0);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  ClearSyncPoints();
+
+  // a new MANIFEST (the primary restarts), without AtomicGroups
+  options.atomic_flush = false;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "cf1"}, options);
+  ASSERT_OK(Put("foo", "v3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ("v3", SecondaryGet("foo"));
+  ASSERT_EQ("v2", SecondaryGet("bar", handles_secondary_[1]));
+}
+
+// The re-read replays the whole MANIFEST, including the add, the edits and
+// the drop of column families that the secondary does not have: one it did
+// not open, one created after it opened, and one it opened, all dropped.
+TEST_F(DBSecondaryTest, CatchUpRecoversAfterAFailureWithDroppedColumnFamilies) {
+  Options options;
+  options.env = env_;
+  OpenPrimaryAndSecondary(options, {"opened", "not_opened"}, {"opened"});
+  CreateColumnFamilies({"created_after_open"}, options);
+  // handles_: default, "opened", "not_opened", "created_after_open"
+  ASSERT_EQ(4, handles_.size());
+  for (int cf = 1; cf < 4; ++cf) {
+    ASSERT_OK(Put(cf, "bar", "bar_val"));
+    ASSERT_OK(Flush(cf));
+  }
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  for (int cf = 1; cf < 4; ++cf) {
+    ASSERT_OK(dbfull()->DropColumnFamily(handles_[cf]));
+  }
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Flush());
+  int applied = 0;
+  FailAppliedEdits([](int i) { return i == 0; }, &applied);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ClearSyncPoints();
+  ASSERT_EQ("foo_val_2", SecondaryGet("foo"));
+}
+
+// A real error rather than an injected one: the secondary fails to open a new
+// table file once (e.g. a remote file system fails for a short time).
+TEST_F(DBSecondaryTest, CatchUpRecoversAfterATransientTableOpenFailure) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  OpenPrimaryAndSecondary(options, {}, {});
+
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Flush());
+  int opens = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "TableCache::GetTableReader:BeforeOpenFile", [&](void* arg) {
+        if (opens++ == 0) {
+          *static_cast<Status*>(arg) = Status::IOError("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsIOError());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ClearSyncPoints();
+  ASSERT_EQ("foo_val_2", SecondaryGet("foo"));
+}
+
+// The primary restarts after the failed catch-up, and deletes the MANIFEST
+// that it failed on: the next catch-up re-reads the new MANIFEST, the one
+// CURRENT names, at once.
+TEST_F(DBSecondaryTest, CatchUpRecoversAfterAFailureWhenThePrimaryRestarts) {
+  Options options;
+  options.env = env_;
+  OpenPrimaryAndSecondary(options, {}, {});
+
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Flush());
+  int applied = 0;
+  FailAppliedEdits([](int i) { return i == 0; }, &applied);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  ClearSyncPoints();
+
+  Reopen(options);
+  ASSERT_OK(Put("foo", "foo_val_3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ("foo_val_3", SecondaryGet("foo"));
+}
+
+// A MANIFEST whose re-read fails as well is not replayed again on every
+// catch-up (each replay holds the DB mutex for the whole MANIFEST): the error
+// is kept, cheaply, until the primary writes a new MANIFEST, which is read.
+TEST_F(DBSecondaryTest, AFailingManifestIsReReadOnlyOnce) {
+  Options options;
+  options.env = env_;
+  OpenPrimaryAndSecondary(options, {}, {});
+
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Flush());
+
+  // every edit fails while `failing`
+  bool failing = true;
+  int applied = 0;
+  FailAppliedEdits([&failing](int) { return failing; }, &applied);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  const int first = applied;
+  ASSERT_GT(first, 0);
+  // the one re-read of the MANIFEST
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  const int reread = applied;
+  ASSERT_GT(reread, first);
+  // no further replay, even once the edits would apply again
+  failing = false;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  }
+  ASSERT_EQ(reread, applied);
+
+  // a new MANIFEST (the primary restarts) is read, and the secondary catches up
+  Reopen(options);
+  ASSERT_OK(Put("foo", "foo_val_3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_GT(applied, reread);
+  ClearSyncPoints();
+  ASSERT_EQ("foo_val_3", SecondaryGet("foo"));
+}
+
+// A MANIFEST above the re-read limit is never re-read (the re-read would hold
+// the DB mutex for too long): the error is kept until a new MANIFEST.
+TEST_F(DBSecondaryTest, AManifestAboveTheLimitIsNotReRead) {
+  Options options;
+  options.env = env_;
+  OpenPrimaryAndSecondary(options, {}, {});
+
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Flush());
+
+  int applied = 0;
+  FailAppliedEdits([](int i) { return i == 0; }, &applied);
+  LimitManifestReread(0);
+  ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  const int first = applied;
+  // over the limit: no re-read, no edit applied, the error is kept
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(db_secondary_->TryCatchUpWithPrimary().IsCorruption());
+  }
+  ASSERT_EQ(first, applied);
+
+  // a new MANIFEST (the primary restarts) is read, and the secondary catches up
+  Reopen(options);
+  ASSERT_OK(Put("foo", "foo_val_3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ClearSyncPoints();
+  ASSERT_EQ("foo_val_3", SecondaryGet("foo"));
 }
 
 TEST_F(DBSecondaryTest, SwitchManifest) {

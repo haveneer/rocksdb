@@ -735,6 +735,15 @@ VersionEditHandlerPointInTime::~VersionEditHandlerPointInTime() {
   versions_.clear();
 }
 
+void VersionEditHandlerPointInTime::ResetAtomicGroupState() {
+  for (const auto& cfid_and_version : atomic_update_versions_) {
+    delete cfid_and_version.second;
+  }
+  atomic_update_versions_.clear();
+  atomic_update_versions_missing_ = 0;
+  in_atomic_group_ = false;
+}
+
 Status VersionEditHandlerPointInTime::OnAtomicGroupReplayBegin() {
   if (in_atomic_group_) {
     return Status::Corruption("unexpected AtomicGroup start");
@@ -1075,6 +1084,7 @@ Status ManifestTailer::Initialize() {
 Status ManifestTailer::ApplyVersionEdit(VersionEdit& edit,
                                         ColumnFamilyData** cfd) {
   Status s = VersionEditHandler::ApplyVersionEdit(edit, cfd);
+  TEST_SYNC_POINT_CALLBACK("ManifestTailer::ApplyVersionEdit:Status", &s);
   if (s.ok()) {
     assert(cfd);
     if (*cfd) {

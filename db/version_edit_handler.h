@@ -338,6 +338,10 @@ class VersionEditHandlerPointInTime : public VersionEditHandler {
 
   bool in_atomic_group_ = false;
 
+  // Forgets an AtomicGroup whose replay an error interrupted, so that a later
+  // replay of the MANIFEST does not start inside it.
+  void ResetAtomicGroupState();
+
  private:
   bool AtomicUpdateVersionsCompleted();
   bool AtomicUpdateVersionsContains(uint32_t cfid);
@@ -379,6 +383,46 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
   void PrepareToReadNewManifest() {
     initialized_ = false;
     ClearReadBuffer();
+  }
+
+  // Clears the error of a failed catch-up, and the state of an AtomicGroup
+  // the error interrupted. The record the tailer failed on has been consumed,
+  // so the caller must make the tailer read a MANIFEST from its start (the
+  // current one again, or a new one after a switch, which calls
+  // PrepareToReadNewManifest()) before it reads any further record.
+  void ClearFailedCatchUp() {
+    status_ = Status::OK();
+    ResetAtomicGroupState();
+  }
+
+  // As ClearFailedCatchUp(), for a re-read of the same MANIFEST from its start.
+  // Its first records carry an older last sequence than the one already read
+  // from it, and the last sequence is asserted never to decrease while
+  // records are read. So the last sequence is forgotten and read afresh;
+  // every other parameter is kept, and the re-read updates it as any read
+  // does.
+  void PrepareToReReadManifest() {
+    ClearFailedCatchUp();
+    const VersionEditParams kept = version_edit_params_;
+    version_edit_params_.Clear();
+    if (kept.HasDbId()) {
+      version_edit_params_.SetDBId(kept.GetDbId());
+    }
+    if (kept.HasLogNumber()) {
+      version_edit_params_.SetLogNumber(kept.GetLogNumber());
+    }
+    if (kept.HasPrevLogNumber()) {
+      version_edit_params_.SetPrevLogNumber(kept.GetPrevLogNumber());
+    }
+    if (kept.HasNextFile()) {
+      version_edit_params_.SetNextFile(kept.GetNextFile());
+    }
+    if (kept.HasMaxColumnFamily()) {
+      version_edit_params_.SetMaxColumnFamily(kept.GetMaxColumnFamily());
+    }
+    if (kept.HasMinLogNumberToKeep()) {
+      version_edit_params_.SetMinLogNumberToKeep(kept.GetMinLogNumberToKeep());
+    }
   }
 
   std::unordered_set<ColumnFamilyData*>& GetUpdatedColumnFamilies() {

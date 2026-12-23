@@ -1,0 +1,1 @@
+Fixed a secondary instance whose `TryCatchUpWithPrimary()` failed once failing every later catch-up with the same error, until it was reopened. The next catch-up now re-reads the current MANIFEST from its start, once per failure, unless the MANIFEST is larger than 4 MiB.
