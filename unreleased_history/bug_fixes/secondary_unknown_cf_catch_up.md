@@ -1,0 +1,1 @@
+Fixed a secondary instance failing every `TryCatchUpWithPrimary()` with "MANIFEST record referencing unknown column family" after the primary created a column family the secondary had not opened. A secondary now ignores such a column family consistently: its creation, its later edits and its drop.
