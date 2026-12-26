@@ -1097,6 +1097,13 @@ Status ManifestTailer::OnColumnFamilyAdd(VersionEdit& edit,
   *cfd = tmp_cfd;
   if (!tmp_cfd) {
     // For now, ignore new column families created after Recover() succeeds.
+    // Remember the ignored column family, so that the later edits of it (and
+    // its drop) are ignored as well, the same way Recover() ignores a column
+    // family it was not asked to open. Without this, the next edit of the new
+    // column family fails the catch-up with "MANIFEST record referencing
+    // unknown column family" (#12821).
+    do_not_open_column_families_.emplace(edit.GetColumnFamily(),
+                                         edit.GetColumnFamilyName());
     return Status::OK();
   }
   auto builder_iter = builders_.find(edit.GetColumnFamily());
