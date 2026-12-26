@@ -1253,6 +1253,56 @@ TEST_F(DBSecondaryTest, PrimaryDropColumnFamily) {
   ASSERT_EQ("foo_val_1", value);
 }
 
+// #12821: a column family the primary creates after the secondary opened is
+// ignored by the secondary, consistently: its add, its later edits and its
+// drop, also across a primary restart (a new MANIFEST).
+TEST_F(DBSecondaryTest, PrimaryCreatesColumnFamilyAfterSecondaryOpen) {
+  Options options;
+  options.env = env_;
+  Reopen(options);
+
+  Options options1;
+  options1.env = env_;
+  options1.max_open_files = -1;
+  OpenSecondary(options1);
+
+  ASSERT_OK(Put("foo", "foo_val_1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  // The new column family's add, a write to it that the secondary replays from
+  // the WAL, then an edit of it (a flush). Reopen() opened the default column
+  // family only, so handles_ holds just the new one, at index 0 (and Flush(0)
+  // would flush the default column family).
+  CreateColumnFamilies({"new_cf"}, options);
+  ASSERT_EQ(1, handles_.size());
+  ASSERT_OK(db_->Put(WriteOptions(), handles_[0], "bar", "bar_val_1"));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_OK(db_->Flush(FlushOptions(), handles_[0]));
+  ASSERT_OK(Put("foo", "foo_val_2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+
+  ReadOptions ropts;
+  ropts.verify_checksums = true;
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ropts, "foo", &value));
+  ASSERT_EQ("foo_val_2", value);
+
+  // Across a primary restart (the secondary switches to the new MANIFEST,
+  // which adds the column family again) and the column family's drop.
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "new_cf"}, options);
+  ASSERT_OK(Put(1 /*cf*/, "bar", "bar_val_2"));
+  ASSERT_OK(Flush(1 /*cf*/));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_OK(dbfull()->DropColumnFamily(handles_[1]));
+  ASSERT_OK(Put("foo", "foo_val_3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_OK(db_secondary_->Get(ropts, "foo", &value));
+  ASSERT_EQ("foo_val_3", value);
+}
+
 TEST_F(DBSecondaryTest, SwitchManifest) {
   Options options;
   options.env = env_;
