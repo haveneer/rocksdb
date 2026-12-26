@@ -1,0 +1,167 @@
+name: Unisyn
+
+# The fork's own tests. Unisyn is a RocksDB release (UNISYN_BASE) plus a --no-ff merge of each
+# fix/* branch (one fix each, for a future pull request to facebook/rocksdb), then this commit.
+# On every push of Unisyn, RocksDB's db_secondary_test (debug, sync points on) runs on Unisyn and
+# on each commit that Unisyn merged (the second parent of each of its merges), alone. Those are
+# the commits Unisyn carries, whatever the fix/* branches point to now. A fix branch is merged
+# into Unisyn again whenever it changes, so that push tests it.
+# Test fails first: each fix branch (based on UNISYN_BASE) carries a commit that adds its tests,
+# each named by a `Red: <Suite.Test>` trailer, before the fix. The red-first job builds that
+# commit and checks that each named test runs and fails there (an assertion or an abort); the
+# jobs above check that it passes once the fix is in. A merged branch without such a commit fails
+# the run: a fix comes with a test that proves it.
+on:
+  push:
+    branches: [Unisyn]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unisyn-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # -eo pipefail: a failed command in a pipeline fails the step
+    shell: bash
+
+env:
+  # The RocksDB release Unisyn is based on: v11.8.1. Update it with Unisyn's base.
+  UNISYN_BASE: abeebd9630f11bd08c28b7bd43c7bdfc62050654
+
+jobs:
+  refs:
+    name: Refs to test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+      reds: ${{ steps.list.outputs.reds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - id: list
+        run: |
+          target() { jq -nc --arg name "$1" --arg sha "$2" '{name: $name, sha: $sha}'; }
+          merges() { git rev-list --merges --first-parent --parents "$UNISYN_BASE..$GITHUB_SHA"; }
+          targets=$({
+            target "$GITHUB_REF_NAME" "$GITHUB_SHA"
+            merges | while read -r merge _first second rest; do
+              [ -z "$rest" ] || { echo "::error::$merge has more than two parents" >&2; exit 1; }
+              name=$(git log -1 --format=%s "$merge" | sed -n 's/^Merge \(.*\) into Unisyn$/\1/p')
+              target "${name:-$second}" "$second"
+            done
+          } | jq -sc .)
+          # the commits of each merged branch (from UNISYN_BASE, so that a branch merged again
+          # after a change still shows its test commit) that name red tests, each commit once
+          reds=$(merges | while read -r merge _first second _; do
+              name=$(git log -1 --format=%s "$merge" | sed -n 's/^Merge \(.*\) into Unisyn$/\1/p')
+              found=0
+              for c in $(git rev-list --reverse "$UNISYN_BASE..$second"); do
+                red=$(git log -1 --format='%(trailers:key=Red,valueonly,unfold,separator=%x3A)' "$c")
+                [ -n "$red" ] || continue
+                found=1
+                jq -nc --arg name "${name:-$second}" --arg sha "$c" --arg red "$red" \
+                  '{name: $name, sha: $sha, red: $red}'
+              done
+              [ "$found" = 1 ] || { echo "::error::${name:-$second}: no commit names a red test (Red: trailer)" >&2; exit 1; }
+            done | jq -sc 'unique_by(.sha)')
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "reds=$reds" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "testing \(.name) at \(.sha)"' <<< "$targets"
+          jq -r '.[] | "red first: \(.red) at \(.sha) (\(.name))"' <<< "$reds"
+
+  secondary:
+    needs: refs
+    name: "db_secondary_test: ${{ matrix.target.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.refs.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.target.sha }}
+          persist-credentials: false
+
+      - name: Build db_secondary_test (debug, sync points on)
+        run: make -j"$(nproc)" DEBUG_LEVEL=1 db_secondary_test
+
+      - name: The whole secondary suite; on a failure, each test alone
+        env:
+          TEST_TMPDIR: ${{ runner.temp }}/rocksdb-test
+        run: |
+          if timeout 3600 ./db_secondary_test; then exit 0; fi
+          # One abort (a debug assertion) ends a run: run each test alone to name every failure.
+          tests=$(./db_secondary_test --gtest_list_tests |
+            awk '/^[^ ]/ {s=$1} /^  / {print s $1}' | grep -v -e '^DISABLED_' -e '\.DISABLED_' || true)
+          failed=0
+          for t in $tests; do
+            if timeout 600 ./db_secondary_test --gtest_filter="$t" > "$RUNNER_TEMP/one.log" 2>&1; then
+              echo "PASS $t"
+            else
+              echo "::error::$t failed"
+              tail -40 "$RUNNER_TEMP/one.log"
+              failed=$((failed + 1))
+            fi
+          done
+          if [ -z "$tests" ]; then
+            echo "::error::the whole suite failed, and its tests could not be listed"
+          elif [ "$failed" -eq 0 ]; then
+            echo "::error::the whole suite failed, but every test passed alone (an order-dependent or flaky failure)"
+          fi
+          exit 1
+
+  red-first:
+    needs: refs
+    if: needs.refs.outputs.reds != '[]'
+    name: "test fails first: ${{ matrix.red.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        red: ${{ fromJSON(needs.refs.outputs.reds) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.red.sha }}
+          persist-credentials: false
+
+      # a build failure proves nothing: the test commit must build
+      - name: Build db_secondary_test at the test commit (debug, sync points on)
+        run: make -j"$(nproc)" DEBUG_LEVEL=1 db_secondary_test
+
+      - name: Each named test fails before its fix
+        env:
+          TEST_TMPDIR: ${{ runner.temp }}/rocksdb-test
+          RED: ${{ matrix.red.red }}
+        run: |
+          bad=0
+          IFS=: read -ra tests <<< "$RED"
+          for t in "${tests[@]}"; do
+            log="$RUNNER_TEMP/red.log"
+            rc=0; timeout 600 ./db_secondary_test --gtest_filter="$t" > "$log" 2>&1 || rc=$?
+            if ! grep -qxF "[ RUN      ] $t" "$log"; then
+              echo "::error::$t did not run (no such test)"; tail -20 "$log"; bad=1
+            elif [ "$rc" -eq 124 ]; then
+              echo "::error::$t timed out"; bad=1
+            elif [ "$rc" -eq 0 ]; then
+              echo "::error::$t passes before its fix"; bad=1
+            elif grep -qF "[       OK ] $t " "$log"; then
+              echo "::error::$t passed, but the run failed for another reason"; tail -40 "$log"; bad=1
+            else
+              # an assertion ([  FAILED  ]) or an abort: red before the fix
+              echo "RED as expected: $t (exit $rc)"; grep -m1 -E "Corruption|Failure|Assertion|error" "$log" || true
+            fi
+          done
+          exit "$bad"
